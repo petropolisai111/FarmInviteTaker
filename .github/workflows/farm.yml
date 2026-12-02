@@ -1,0 +1,73 @@
+name: oxaam-farm
+
+on:
+  workflow_dispatch:
+    inputs:
+      offset:
+        description: "Accounts already done"
+        default: "0"
+      remaining:
+        description: "Accounts still to create"
+        default: "100"
+      per_job:
+        description: "Accounts per runner"
+        default: "5"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: oxaam-chain
+  cancel-in-progress: false
+
+jobs:
+  farm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Run batch
+        run: |
+          python farm.py \
+            --offset "${{ inputs.offset }}" \
+            --count "${{ inputs.per_job }}"
+
+      - name: Upload accounts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accounts-${{ inputs.offset }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Dispatch next batch
+        if: always() && fromJSON(inputs.remaining) > fromJSON(inputs.per_job)
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.ref_name }}
+          NEXT: ${{ fromJSON(inputs.offset) + fromJSON(inputs.per_job) }}
+          REM: ${{ fromJSON(inputs.remaining) - fromJSON(inputs.per_job) }}
+          PER: ${{ inputs.per_job }}
+        run: |
+          PAYLOAD=$(printf '{"ref":"%s","inputs":{"offset":"%s","remaining":"%s","per_job":"%s"}}' \
+            "$REF" "$NEXT" "$REM" "$PER")
+          curl -sS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/farm.yml/dispatches" \
+            -d "$PAYLOAD"
+          echo "queued batch starting at $NEXT (remaining $REM)"
