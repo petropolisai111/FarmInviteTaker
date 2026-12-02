@@ -12,7 +12,12 @@ import string
 import sys
 from datetime import datetime, timezone
 
-from playwright.async_api import async_playwright
+try:
+    from patchright.async_api import async_playwright
+    ENGINE = "patchright"
+except ImportError:
+    from playwright.async_api import async_playwright
+    ENGINE = "playwright"
 
 BASE = "https://www.oxaam.com"
 LINK = "https://www.oxaam.com/invite/r/AXP8C"
@@ -70,8 +75,8 @@ STEALTH = """
 })();
 """
 
-ARGS = ["--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage",
-        "--no-first-run", "--no-default-browser-check", "--disable-features=Translate"]
+ARGS = ["--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check",
+        "--disable-features=Translate"]
 
 
 def now():
@@ -89,7 +94,6 @@ def ident():
 
 
 async def diag(page, idx, try_no, tag):
-    """Screenshot + html + title so the artifact shows what went wrong."""
     base = os.path.join(OUT, f"diag_{idx:03d}_{try_no}_{tag}")
     try:
         with open(base + ".txt", "w", encoding="utf-8") as fh:
@@ -101,8 +105,7 @@ async def diag(page, idx, try_no, tag):
         pass
 
 
-async def wait_form(page, timeout=60000):
-    """Wait for #name, sitting out a Cloudflare interstitial."""
+async def wait_form(page, timeout=20000):
     end = asyncio.get_event_loop().time() + timeout / 1000
     while asyncio.get_event_loop().time() < end:
         try:
@@ -110,7 +113,27 @@ async def wait_form(page, timeout=60000):
                 return True
         except Exception:
             pass
-        await page.wait_for_timeout(1000)
+        await page.wait_for_timeout(800)
+    return False
+
+
+async def ensure_form(page):
+    """Try to get past a challenge: reload a couple of times before giving up."""
+    for _ in range(3):
+        if await wait_form(page, 20000):
+            return True
+        try:
+            title = (await page.title()).lower()
+        except Exception:
+            title = ""
+        if any(k in title for k in ("just a moment", "verifying", "attention", "moment")):
+            try:
+                await page.reload(wait_until="domcontentloaded", timeout=40000)
+                await page.wait_for_timeout(2000)
+            except Exception:
+                pass
+            continue
+        break
     return False
 
 
@@ -119,7 +142,7 @@ async def register(page, acct):
         acct["password"] = pw
         try:
             await page.goto(f"{BASE}/register", wait_until="domcontentloaded", timeout=35000)
-            if not await wait_form(page, 30000):
+            if not await ensure_form(page):
                 return "challenge"
             await page.wait_for_timeout(random.randint(500, 1000))
             await page.fill("#name", acct["name"])
@@ -158,8 +181,6 @@ async def attempt(browser, acct, idx, try_no):
         page = await ctx.new_page()
         page.set_default_timeout(35000)
 
-        # Read the join reply before the page navigates away, then pass it through
-        # untouched so the site still performs its own redirect.
         async def on_api(route):
             if route.request.method != "POST":
                 return await route.continue_()
@@ -174,7 +195,17 @@ async def attempt(browser, acct, idx, try_no):
         await page.route("**/invite/api.php", on_api)
 
         await page.goto(LINK, wait_until="domcontentloaded", timeout=40000)
-        if not await wait_form(page):
+
+        # fast fail: if the API itself is blocked, the IP is capped/challenged
+        try:
+            probe = await page.request.get(f"{BASE}/invite/api.php?a=challenge", timeout=20000)
+            if probe.status == 403:
+                await diag(page, idx, try_no, "api403")
+                return "blocked", "api 403", "-", ""
+        except Exception:
+            pass
+
+        if not await ensure_form(page):
             await diag(page, idx, try_no, "noform")
             return "blocked", "no form", "-", ""
 
@@ -182,7 +213,6 @@ async def attempt(browser, acct, idx, try_no):
         await page.fill("#name", acct["name"])
         await page.click("#joinBtn")
 
-        # wait for either the reply or the redirect the site performs
         for _ in range(60):
             if captured["body"] or "me.php" in page.url:
                 break
@@ -198,16 +228,15 @@ async def attempt(browser, acct, idx, try_no):
             await diag(page, idx, try_no, "badjson")
             return "error", f"bad body {captured['status']}", "-", ""
 
-        if data.get("have") and not data.get("counted"):
-            return "dup", "same-device", "-", ""
         if captured["status"] == 429:
             return "cap", "429", "-", ""
         if captured["status"] == 403:
-            return "blocked", "403", "-", ""
+            return "blocked", "api 403", "-", ""
+        if data.get("have") and not data.get("counted"):
+            return "dup", "same-device", "-", ""
         if not (data.get("ok") or data.get("counted")):
             return "fail", (data.get("error") or "fail")[:40], "-", ""
 
-        # success — let the site finish its redirect and keep proof of it
         try:
             await page.wait_for_url("**/me.php**", timeout=20000)
         except Exception:
@@ -229,23 +258,18 @@ async def attempt(browser, acct, idx, try_no):
             pass
 
 
-async def one(browser_ref, idx, writer, fh):
+async def one(ref, idx, writer, fh):
     acct = ident()
     status, note, reg, redirect = "error", "not-run", "-", ""
 
     for try_no in range(1, 4):
-        browser = browser_ref["b"]
         if try_no > 1:
-            # hard restart: a stuck Cloudflare state lives in the browser, not the context
             try:
-                await browser.close()
+                await ref["b"].close()
             except Exception:
                 pass
-            browser = await browser_ref["p"].chromium.launch(
-                channel="chromium", headless=False, args=ARGS)
-            browser_ref["b"] = browser
-
-        status, note, reg, redirect = await attempt(browser, acct, idx, try_no)
+            ref["b"] = await ref["p"].chromium.launch(headless=False, args=ARGS)
+        status, note, reg, redirect = await attempt(ref["b"], acct, idx, try_no)
         if status in ("counted", "cap"):
             break
         await asyncio.sleep(random.uniform(3, 6))
@@ -260,12 +284,14 @@ async def one(browser_ref, idx, writer, fh):
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--offset", type=int, default=0)
-    ap.add_argument("--count", type=int, default=5)
+    ap.add_argument("--count", type=int, default=3)
     args = ap.parse_args()
 
     count = max(0, args.count)
     os.makedirs(OUT, exist_ok=True)
     path = os.path.join(OUT, f"accounts_{args.offset:03d}_{args.offset + count:03d}.csv")
+
+    print(f"engine={ENGINE} proxies={len(PROXIES)}", flush=True)
 
     with open(path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
@@ -273,8 +299,7 @@ async def main():
                          "counted", "note", "register", "redirect"])
 
         async with async_playwright() as p:
-            browser = await p.chromium.launch(channel="chromium", headless=False, args=ARGS)
-            ref = {"b": browser, "p": p}
+            ref = {"b": await p.chromium.launch(headless=False, args=ARGS), "p": p}
             for i in range(args.offset + 1, args.offset + count + 1):
                 await one(ref, i, writer, fh)
                 await asyncio.sleep(random.uniform(3, 6))
