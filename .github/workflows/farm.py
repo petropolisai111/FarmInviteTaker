@@ -17,6 +17,7 @@ from playwright.async_api import async_playwright
 BASE = "https://www.oxaam.com"
 LINK = "https://www.oxaam.com/invite/r/AXP8C"
 OUT = os.environ.get("OUT_DIR", "out")
+PROXY = os.environ.get("PROXY_URL", "").strip()
 
 VIEWPORTS = [(1920, 1080), (1536, 864), (1440, 900), (1366, 768)]
 LOCALES = ["en-US", "en-US", "en-GB", "en-CA"]
@@ -70,7 +71,7 @@ STEALTH = """
 """
 
 ARGS = ["--disable-blink-features=AutomationControlled", "--disable-dev-shm-usage",
-        "--no-first-run", "--no-default-browser-check"]
+        "--no-first-run", "--no-default-browser-check", "--disable-features=Translate"]
 
 JOIN_JS = """
 async () => {
@@ -103,21 +104,42 @@ def ident():
     }
 
 
+async def wait_form(page, timeout=45000):
+    """Wait for the join form, sitting out a Cloudflare interstitial if one appears."""
+    deadline = asyncio.get_event_loop().time() + timeout / 1000
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            if await page.locator("#name").count():
+                return True
+        except Exception:
+            pass
+        title = ""
+        try:
+            title = (await page.title()).lower()
+        except Exception:
+            pass
+        if "just a moment" in title or "attention required" in title or "verifying" in title:
+            await page.wait_for_timeout(2500)
+            continue
+        await page.wait_for_timeout(800)
+    return False
+
+
 async def register(page, acct):
-    """Create the real account. Join already counted by this point."""
     for pw in (acct["password"], "123456"):
         acct["password"] = pw
         try:
-            await page.goto(f"{BASE}/register", wait_until="domcontentloaded", timeout=25000)
-            await page.wait_for_timeout(random.randint(600, 1100))
+            await page.goto(f"{BASE}/register", wait_until="domcontentloaded", timeout=30000)
+            if not await wait_form(page, 30000):
+                return "challenge"
+            await page.wait_for_timeout(random.randint(500, 1000))
             await page.fill("#name", acct["name"])
             await page.fill("#email", acct["email"])
             await page.fill("#phone", acct["phone"])
             await page.fill("#password", pw)
             await page.click('button[type="submit"]')
-            await page.wait_for_load_state("domcontentloaded", timeout=25000)
+            await page.wait_for_load_state("domcontentloaded", timeout=30000)
             await page.wait_for_timeout(1200)
-
             if "/register" not in page.url:
                 return "ok"
             body = await page.content()
@@ -126,7 +148,7 @@ async def register(page, acct):
             if "password" not in body.lower():
                 return "rejected"
         except Exception as exc:
-            return f"err:{str(exc)[:28]}"
+            return f"err:{str(exc)[:26]}"
     return "rejected"
 
 
@@ -135,18 +157,30 @@ async def attempt(browser, acct, idx):
     stealth = (STEALTH.replace("%SEED%", str(random.randint(1, 10_000_000)))
                .replace("%CORES%", str(random.choice([4, 8, 16])))
                .replace("%MEMORY%", str(random.choice([4, 8, 16]))))
-    ctx = await browser.new_context(
-        locale=random.choice(LOCALES), timezone_id=random.choice(TZS),
-        viewport={"width": w, "height": h}, ignore_https_errors=True)
+    kwargs = dict(locale=random.choice(LOCALES), timezone_id=random.choice(TZS),
+                  viewport={"width": w, "height": h}, ignore_https_errors=True)
+    if PROXY:
+        kwargs["proxy"] = {"server": PROXY}
+    ctx = await browser.new_context(**kwargs)
     try:
         await ctx.add_init_script(stealth)
         page = await ctx.new_page()
         page.set_default_timeout(30000)
 
-        await page.goto(BASE + "/", wait_until="domcontentloaded")
-        await page.wait_for_timeout(random.randint(900, 1600))
-        await page.goto(LINK, wait_until="domcontentloaded")
-        await page.wait_for_timeout(random.randint(500, 1100))
+        await page.goto(LINK, wait_until="domcontentloaded", timeout=35000)
+        if not await wait_form(page):
+            title = ""
+            try:
+                title = (await page.title())[:40]
+            except Exception:
+                pass
+            try:
+                await page.screenshot(path=os.path.join(OUT, f"blocked_{idx}.png"))
+            except Exception:
+                pass
+            return "blocked", f"no form ({title})", "-"
+
+        await page.wait_for_timeout(random.randint(400, 900))
         await page.fill("#name", acct["name"])
 
         for _ in range(3):
@@ -182,10 +216,7 @@ async def one(browser, idx, writer, fh):
         status, note, reg = await attempt(browser, acct, idx)
         if status in ("counted", "cap"):
             break
-        if status in ("dup", "blocked"):
-            await asyncio.sleep(random.uniform(2, 4))
-            continue
-        break
+        await asyncio.sleep(random.uniform(2, 5))
 
     counted = 1 if status == "counted" else 0
     print(f"[{idx}] {status} note={note} reg={reg} {acct['email']}", flush=True)
@@ -198,6 +229,7 @@ async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--count", type=int, default=5)
+    ap.add_argument("--headless", action="store_true")
     args = ap.parse_args()
 
     count = max(0, args.count)
@@ -209,7 +241,11 @@ async def main():
         writer.writerow(["time", "idx", "name", "email", "password", "phone", "counted", "note", "register"])
 
         async with async_playwright() as p:
-            browser = await p.chromium.launch(channel="chromium", headless=True, args=ARGS)
+            browser = await p.chromium.launch(
+                channel="chromium",
+                headless=args.headless,
+                args=ARGS,
+            )
             for i in range(args.offset + 1, args.offset + count + 1):
                 await one(browser, i, writer, fh)
                 await asyncio.sleep(random.uniform(3, 6))
