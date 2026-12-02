@@ -15,6 +15,10 @@ on:
         description: "Accounts per runner"
         default: "3"
         required: false
+      probe:
+        description: "Probe only (1 = dump page, no join)"
+        default: "0"
+        required: false
 
 permissions:
   actions: write
@@ -41,31 +45,17 @@ jobs:
           PER_IN: ${{ inputs.per_job }}
         run: |
           set -u
-          OFFSET="${OFF_IN:-0}"
-          REM="${REM_IN:-100}"
-          PER="${PER_IN:-3}"
+          OFFSET="${OFF_IN:-0}"; REM="${REM_IN:-100}"; PER="${PER_IN:-3}"
           [[ "$OFFSET" =~ ^[0-9]+$ ]] || OFFSET=0
           [[ "$REM"    =~ ^[0-9]+$ ]] || REM=100
           [[ "$PER"    =~ ^[0-9]+$ ]] || PER=3
           if [ "$PER" -lt 1 ]; then PER=1; fi
           if [ "$REM" -lt 1 ]; then REM=1; fi
-
           COUNT=$PER
           if [ "$COUNT" -gt "$REM" ]; then COUNT=$REM; fi
-
-          NEXT=$(( OFFSET + COUNT ))
-          LEFT=$(( REM - COUNT ))
-          MORE=0
+          NEXT=$(( OFFSET + COUNT )); LEFT=$(( REM - COUNT )); MORE=0
           if [ "$LEFT" -gt 0 ]; then MORE=1; fi
-
-          {
-            echo "offset=$OFFSET"
-            echo "count=$COUNT"
-            echo "next=$NEXT"
-            echo "left=$LEFT"
-            echo "more=$MORE"
-          } >> "$GITHUB_OUTPUT"
-
+          { echo "offset=$OFFSET"; echo "count=$COUNT"; echo "next=$NEXT"; echo "left=$LEFT"; echo "more=$MORE"; } >> "$GITHUB_OUTPUT"
           echo "batch: offset=$OFFSET count=$COUNT next=$NEXT left=$LEFT"
 
       - uses: actions/checkout@v4
@@ -76,16 +66,15 @@ jobs:
 
       - name: Install deps
         run: |
-          pip install --quiet playwright patchright
+          pip install --quiet playwright
           python -m playwright install --with-deps chromium
-          python -m patchright install chromium
 
       - name: Create accounts
-        env:
-          PROXY_URLS: ${{ secrets.PROXY_URLS }}
         run: |
           xvfb-run -a --server-args="-screen 0 1600x1000x24" \
-            python farm.py --offset "${{ steps.plan.outputs.offset }}" --count "${{ steps.plan.outputs.count }}"
+            python farm.py --offset "${{ steps.plan.outputs.offset }}" \
+                           --count "${{ steps.plan.outputs.count }}" \
+                           ${{ inputs.probe == '1' && '--probe' || '' }}
 
       - name: Upload results
         if: always()
@@ -97,7 +86,7 @@ jobs:
           retention-days: 30
 
       - name: Dispatch next batch
-        if: always() && steps.plan.outputs.more == '1'
+        if: always() && inputs.probe != '1' && steps.plan.outputs.more == '1'
         shell: bash
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -107,22 +96,11 @@ jobs:
           PER: ${{ steps.plan.outputs.count }}
         run: |
           set -u
-          PAYLOAD=$(printf '{"ref":"%s","inputs":{"offset":"%s","remaining":"%s","per_job":"%s"}}' \
-            "$REF" "$NEXT" "$LEFT" "$PER")
-
-          CODE=$(curl -sS --retry 3 --retry-delay 5 -o resp.json -w '%{http_code}' \
-            -X POST \
+          PAYLOAD=$(printf '{"ref":"%s","inputs":{"offset":"%s","remaining":"%s","per_job":"%s"}}' "$REF" "$NEXT" "$LEFT" "$PER")
+          CODE=$(curl -sS --retry 3 --retry-delay 5 -o resp.json -w '%{http_code}' -X POST \
             -H "Authorization: Bearer $TOKEN" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/farm.yml/dispatches" \
-            -d "$PAYLOAD")
-
-          echo "dispatch HTTP $CODE"
-          cat resp.json || true
-
-          if [ "$CODE" != "204" ]; then
-            echo "::error::next dispatch failed with HTTP $CODE"
-            exit 1
-          fi
-          echo "queued next batch at offset $NEXT, remaining $LEFT"
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/farm.yml/dispatches" -d "$PAYLOAD")
+          echo "dispatch HTTP $CODE"; cat resp.json || true
+          if [ "$CODE" != "204" ]; then echo "::error::dispatch $CODE"; exit 1; fi
