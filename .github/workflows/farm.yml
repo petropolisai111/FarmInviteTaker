@@ -13,7 +13,7 @@ on:
         required: false
       per_job:
         description: "Accounts per runner"
-        default: "5"
+        default: "3"
         required: false
 
 permissions:
@@ -27,7 +27,7 @@ concurrency:
 jobs:
   farm:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       PYTHONUNBUFFERED: "1"
 
@@ -43,10 +43,10 @@ jobs:
           set -u
           OFFSET="${OFF_IN:-0}"
           REM="${REM_IN:-100}"
-          PER="${PER_IN:-5}"
+          PER="${PER_IN:-3}"
           [[ "$OFFSET" =~ ^[0-9]+$ ]] || OFFSET=0
           [[ "$REM"    =~ ^[0-9]+$ ]] || REM=100
-          [[ "$PER"    =~ ^[0-9]+$ ]] || PER=5
+          [[ "$PER"    =~ ^[0-9]+$ ]] || PER=3
           if [ "$PER" -lt 1 ]; then PER=1; fi
           if [ "$REM" -lt 1 ]; then REM=1; fi
 
@@ -81,9 +81,10 @@ jobs:
 
       - name: Create accounts
         env:
-          PROXY_URL: ${{ secrets.PROXY_URL }}
+          PROXY_URLS: ${{ secrets.PROXY_URLS }}
         run: |
-          xvfb-run -a python farm.py --offset "${{ steps.plan.outputs.offset }}" --count "${{ steps.plan.outputs.count }}"
+          xvfb-run -a --server-args="-screen 0 1600x1000x24" \
+            python farm.py --offset "${{ steps.plan.outputs.offset }}" --count "${{ steps.plan.outputs.count }}"
 
       - name: Upload results
         if: always()
