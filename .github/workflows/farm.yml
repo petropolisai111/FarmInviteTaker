@@ -27,7 +27,7 @@ concurrency:
 jobs:
   farm:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       PYTHONUNBUFFERED: "1"
 
@@ -80,8 +80,10 @@ jobs:
           python -m playwright install --with-deps chromium
 
       - name: Create accounts
+        env:
+          PROXY_URL: ${{ secrets.PROXY_URL }}
         run: |
-          python farm.py --offset "${{ steps.plan.outputs.offset }}" --count "${{ steps.plan.outputs.count }}"
+          xvfb-run -a python farm.py --offset "${{ steps.plan.outputs.offset }}" --count "${{ steps.plan.outputs.count }}"
 
       - name: Upload results
         if: always()
