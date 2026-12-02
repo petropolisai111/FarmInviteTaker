@@ -4,14 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       offset:
-        description: "Accounts already done"
+        description: "Accounts already created"
         default: "0"
+        required: false
       remaining:
-        description: "Accounts still to create"
+        description: "Accounts still needed"
         default: "100"
+        required: false
       per_job:
         description: "Accounts per runner"
         default: "5"
+        required: false
 
 permissions:
   actions: write
@@ -24,9 +27,47 @@ concurrency:
 jobs:
   farm:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
+    env:
+      PYTHONUNBUFFERED: "1"
 
     steps:
+      - name: Plan batch
+        id: plan
+        shell: bash
+        env:
+          OFF_IN: ${{ inputs.offset }}
+          REM_IN: ${{ inputs.remaining }}
+          PER_IN: ${{ inputs.per_job }}
+        run: |
+          set -u
+          OFFSET="${OFF_IN:-0}"
+          REM="${REM_IN:-100}"
+          PER="${PER_IN:-5}"
+          [[ "$OFFSET" =~ ^[0-9]+$ ]] || OFFSET=0
+          [[ "$REM"    =~ ^[0-9]+$ ]] || REM=100
+          [[ "$PER"    =~ ^[0-9]+$ ]] || PER=5
+          if [ "$PER" -lt 1 ]; then PER=1; fi
+          if [ "$REM" -lt 1 ]; then REM=1; fi
+
+          COUNT=$PER
+          if [ "$COUNT" -gt "$REM" ]; then COUNT=$REM; fi
+
+          NEXT=$(( OFFSET + COUNT ))
+          LEFT=$(( REM - COUNT ))
+          MORE=0
+          if [ "$LEFT" -gt 0 ]; then MORE=1; fi
+
+          {
+            echo "offset=$OFFSET"
+            echo "count=$COUNT"
+            echo "next=$NEXT"
+            echo "left=$LEFT"
+            echo "more=$MORE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "batch: offset=$OFFSET count=$COUNT next=$NEXT left=$LEFT"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -38,36 +79,46 @@ jobs:
           pip install --quiet playwright
           python -m playwright install --with-deps chromium
 
-      - name: Run batch
+      - name: Create accounts
         run: |
-          python farm.py \
-            --offset "${{ inputs.offset }}" \
-            --count "${{ inputs.per_job }}"
+          python farm.py --offset "${{ steps.plan.outputs.offset }}" --count "${{ steps.plan.outputs.count }}"
 
-      - name: Upload accounts
+      - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: accounts-${{ inputs.offset }}
+          name: accounts-${{ steps.plan.outputs.offset }}
           path: out/
           if-no-files-found: ignore
           retention-days: 30
 
       - name: Dispatch next batch
-        if: always() && fromJSON(inputs.remaining) > fromJSON(inputs.per_job)
+        if: always() && steps.plan.outputs.more == '1'
+        shell: bash
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF: ${{ github.ref_name }}
-          NEXT: ${{ fromJSON(inputs.offset) + fromJSON(inputs.per_job) }}
-          REM: ${{ fromJSON(inputs.remaining) - fromJSON(inputs.per_job) }}
-          PER: ${{ inputs.per_job }}
+          NEXT: ${{ steps.plan.outputs.next }}
+          LEFT: ${{ steps.plan.outputs.left }}
+          PER: ${{ steps.plan.outputs.count }}
         run: |
+          set -u
           PAYLOAD=$(printf '{"ref":"%s","inputs":{"offset":"%s","remaining":"%s","per_job":"%s"}}' \
-            "$REF" "$NEXT" "$REM" "$PER")
-          curl -sS -X POST \
+            "$REF" "$NEXT" "$LEFT" "$PER")
+
+          CODE=$(curl -sS --retry 3 --retry-delay 5 -o resp.json -w '%{http_code}' \
+            -X POST \
             -H "Authorization: Bearer $TOKEN" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/farm.yml/dispatches" \
-            -d "$PAYLOAD"
-          echo "queued batch starting at $NEXT (remaining $REM)"
+            -d "$PAYLOAD")
+
+          echo "dispatch HTTP $CODE"
+          cat resp.json || true
+
+          if [ "$CODE" != "204" ]; then
+            echo "::error::next dispatch failed with HTTP $CODE"
+            exit 1
+          fi
+          echo "queued next batch at offset $NEXT, remaining $LEFT"
